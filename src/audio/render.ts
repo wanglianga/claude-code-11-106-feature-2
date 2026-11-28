@@ -7,8 +7,22 @@
  * - 峰值 |peak| > 1 即超幅，导出必须拒绝并要求调整增益，绝不悄悄截顶
  */
 import type { Clip, MaterialMeta, TimelineDoc } from './types';
-import { clipLength } from './types';
+import { clipLength, isClipMuted } from './types';
 import { checkClipIntegrity, programLength } from './timeline';
+
+/**
+ * 配乐避让在混音中的应用面：仅对配乐轨片段逐样本乘包络增益。
+ * 由调用方（store）在“有效且未旁路”时提供；否则传 null 表示不避让。
+ */
+export interface DuckApply {
+  musicTrackId: string;
+  gainAt: (programSample: number) => number;
+}
+
+export interface RenderOptions {
+  /** 配乐避让（可选）；人声轨永远不被本选项影响 */
+  duck?: DuckApply | null;
+}
 
 export interface RenderResult {
   pcm: Float32Array;
@@ -39,23 +53,32 @@ function yieldToEventLoop(): Promise<void> {
 }
 
 /** 同步渲染（小工程与测试使用） */
-export function renderProgram(doc: TimelineDoc, pcmOf: PcmLookup): RenderResult {
+export function renderProgram(
+  doc: TimelineDoc,
+  pcmOf: PcmLookup,
+  options: RenderOptions = {},
+): RenderResult {
   const problems = checkClipIntegrity(doc);
   if (problems.length > 0) throw new Error(`时间线完整性校验失败: ${problems.join('；')}`);
 
   const length = programLength(doc);
   const out = new Float32Array(length);
   const matLen = new Map(doc.materials.map((m) => [m.id, m.sampleCount]));
+  const duck = options.duck ?? null;
 
   for (const clip of doc.clips) {
+    if (isClipMuted(clip)) continue; // 静音片段不出声
     const src = pcmOf(clip.materialId);
     const total = matLen.get(clip.materialId)!;
     if (src.length < total) {
       throw new Error(`素材 ${clip.materialId} 的 PCM 未就绪或长度不符`);
     }
     const len = clipLength(clip);
+    const applyDuck = duck !== null && clip.trackId === duck.musicTrackId;
     for (let k = 0; k < len; k += 1) {
-      out[clip.start + k] += src[clip.sourceStart + k] * clip.gain;
+      const at = clip.start + k;
+      const g = applyDuck ? duck.gainAt(at) : 1;
+      out[at] += src[clip.sourceStart + k] * clip.gain * g;
     }
   }
 
@@ -80,6 +103,7 @@ export async function renderProgramAsync(
   pcmOf: PcmLookup,
   token: TaskToken,
   onProgress?: (done: number, total: number) => void,
+  options: RenderOptions = {},
 ): Promise<RenderResult> {
   const problems = checkClipIntegrity(doc);
   if (problems.length > 0) throw new Error(`时间线完整性校验失败: ${problems.join('；')}`);
@@ -89,17 +113,22 @@ export async function renderProgramAsync(
   const matLen = new Map(doc.materials.map((m) => [m.id, m.sampleCount]));
   const clips: Clip[] = doc.clips;
   const BATCH = 8;
+  const duck = options.duck ?? null;
 
   for (let b = 0; b < clips.length; b += BATCH) {
     if (token.isCancelled) throw new DOMException('渲染任务已被新编辑取代', 'AbortError');
     const slice = clips.slice(b, b + BATCH);
     for (const clip of slice) {
+      if (isClipMuted(clip)) continue;
       const src = pcmOf(clip.materialId);
       const total = matLen.get(clip.materialId)!;
       if (src.length < total) throw new Error(`素材 ${clip.materialId} 的 PCM 未就绪`);
       const len = clipLength(clip);
+      const applyDuck = duck !== null && clip.trackId === duck.musicTrackId;
       for (let k = 0; k < len; k += 1) {
-        out[clip.start + k] += src[clip.sourceStart + k] * clip.gain;
+        const at = clip.start + k;
+        const g = applyDuck ? duck.gainAt(at) : 1;
+        out[at] += src[clip.sourceStart + k] * clip.gain * g;
       }
     }
     onProgress?.(Math.min(b + BATCH, clips.length), clips.length);
@@ -121,15 +150,21 @@ export async function renderProgramAsync(
 /**
  * 导出快照：固定本次导出所依据的音频引用与编辑状态。
  * 导出启动后即使继续编辑，也只影响下一次导出。
+ * duckedMusicGain 记录包络在配乐区间上的实际增益曲线（验收/审计用）。
  */
 export interface ExportSnapshot {
   doc: TimelineDoc;
   materialRefs: Array<Pick<MaterialMeta, 'id' | 'sampleCount' | 'kind'>>;
   lengthSamples: number;
   clipCount: number;
+  /** 本次导出是否应用了配乐避让，以及所用音乐轨 */
+  duck: { musicTrackId: string; applied: boolean } | null;
 }
 
-export function buildExportSnapshot(doc: TimelineDoc): ExportSnapshot {
+export function buildExportSnapshot(
+  doc: TimelineDoc,
+  duckInfo: { musicTrackId: string; applied: boolean } | null = null,
+): ExportSnapshot {
   return {
     doc: structuredClone(doc),
     materialRefs: doc.materials.map((m) => ({
@@ -139,6 +174,7 @@ export function buildExportSnapshot(doc: TimelineDoc): ExportSnapshot {
     })),
     lengthSamples: programLength(doc),
     clipCount: doc.clips.length,
+    duck: duckInfo,
   };
 }
 

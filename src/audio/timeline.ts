@@ -199,6 +199,22 @@ export function setClipGain(prev: TimelineDoc, clipId: string, gain: number): Op
 }
 
 /**
+ * 片段静音开关（锁轨拒绝）。
+ * 静音只影响是否出声，保留引用与源区间；显式写 true/false，
+ * 取消静音时若无必要可删除字段，但这里统一写布尔，diff 稳定。
+ */
+export function setClipMuted(prev: TimelineDoc, clipId: string, muted: boolean): OpResult {
+  const clip = getClip(prev, clipId);
+  if (!clip) return fail('片段不存在');
+  if (isLocked(prev, clip.trackId)) return fail('轨道已锁定，静音调整被拒绝');
+  const draft: TimelineDoc = {
+    ...prev,
+    clips: prev.clips.map((c) => (c.id === clipId ? { ...c, muted } : c)),
+  };
+  return commit(prev, draft);
+}
+
+/**
  * 裁短/调整片段源区间（节目起点保持不变，头部/尾部裁切由端点决定）。
  * 锁轨拒绝；源区间必须仍在素材内且非空。
  */

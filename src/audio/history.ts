@@ -26,6 +26,7 @@ export type OpSpec =
   | { type: 'create'; spec: Omit<Clip, 'id'> }
   | { type: 'move'; clipId: string; newStart: number }
   | { type: 'gain'; clipId: string; gain: number }
+  | { type: 'mute'; clipId: string; muted: boolean }
   | { type: 'trim'; clipId: string; sourceStart: number; sourceEnd: number }
   | { type: 'split'; clipId: string; at: number }
   | {
@@ -82,6 +83,8 @@ export function dispatchSpec(doc: TimelineDoc, spec: OpSpec): OpResult {
       return engine.moveClip(doc, spec.clipId, spec.newStart);
     case 'gain':
       return engine.setClipGain(doc, spec.clipId, spec.gain);
+    case 'mute':
+      return engine.setClipMuted(doc, spec.clipId, spec.muted);
     case 'trim':
       return engine.trimClipSource(doc, spec.clipId, spec.sourceStart, spec.sourceEnd);
     case 'split':

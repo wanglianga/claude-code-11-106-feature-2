@@ -406,6 +406,18 @@ button.danger {
   filter: grayscale(0.5) brightness(0.8);
 }
 
+.clip-block.is-muted {
+  opacity: 0.45;
+  border-style: dashed;
+}
+
+.mute-row {
+  display: flex !important;
+  flex-direction: row !important;
+  align-items: center;
+  gap: 6px;
+}
+
 .clip-label {
   font-weight: 600;
   font-size: 12px;
@@ -480,6 +492,88 @@ button.danger {
   gap: 10px;
   justify-content: flex-end;
   flex-wrap: wrap;
+}
+
+/* ---------- 配乐避让工作区 ---------- */
+.ducking-panel {
+  margin: 0 12px 16px;
+  display: grid;
+  gap: 10px;
+}
+
+.ducking-panel h3 {
+  margin: 6px 0 0;
+  font-size: 13px;
+  color: var(--muted);
+}
+
+.ducking-panel > .duck-row {
+  flex-wrap: wrap;
+}
+
+.duck-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.duck-row label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--muted);
+}
+
+.duck-params input {
+  width: 96px;
+}
+
+.duck-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.duck-intervals,
+.duck-nodes,
+.duck-overrides {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 5px;
+  font-size: 12px;
+}
+
+.duck-intervals li,
+.duck-nodes li,
+.duck-overrides li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 4px 8px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--panel-2);
+}
+
+.duck-nodes li.manual {
+  border-color: #8a6d3b;
+}
+
+.duck-graph {
+  background: #0d1117;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  width: 100%;
+  max-width: 100%;
+  height: auto;
+}
+
+.hint.stale {
+  color: #ffb3b2;
 }
 
 @media (max-width: 1200px) {

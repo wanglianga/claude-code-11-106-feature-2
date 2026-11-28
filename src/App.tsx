@@ -10,6 +10,7 @@ import { Toolbar } from './ui/Toolbar';
 import { MaterialsPanel } from './ui/MaterialsPanel';
 import { TimelineView } from './ui/TimelineView';
 import { Inspector } from './ui/Inspector';
+import { DuckingPanel } from './ui/DuckingPanel';
 
 export function App(): JSX.Element {
   const playbackRef = useRef<PlaybackEngine | null>(null);
@@ -111,6 +112,8 @@ export function App(): JSX.Element {
         <TimelineView store={store} />
         <Inspector store={store} />
       </div>
+
+      <DuckingPanel store={store} />
 
       {snap.conflict && (
         <div className="modal-backdrop">

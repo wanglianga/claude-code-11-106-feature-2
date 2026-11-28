@@ -12,6 +12,7 @@
  */
 import { Material, MaterialMeta, TimelineDoc } from '../audio/types';
 import { HistoryLog } from '../audio/history';
+import type { AutoEnvelope, DuckingConfig, OverrideRange } from '../audio/ducking';
 
 const DB_NAME = 'podcast-workbench-db';
 const DB_VERSION = 1;
@@ -20,12 +21,21 @@ const STORE_MATERIALS = 'materials';
 const STORE_HISTORY = 'history';
 export const CHANNEL_NAME = 'podcast-workbench-sync';
 
+/** 随工程持久化的配乐避让状态（配置 + 自动包络 + 人工覆盖） */
+export interface PersistedDuckingRecord {
+  config: DuckingConfig;
+  auto: AutoEnvelope | null;
+  overrides: OverrideRange[];
+}
+
 export interface ProjectRecord {
   id: string;
   name: string;
   doc: TimelineDoc;
   revision: number;
   updatedAt: number;
+  /** 配乐避让状态（缺省 = 从未配置） */
+  ducking?: PersistedDuckingRecord | null;
 }
 
 interface MaterialRecord extends MaterialMeta {
@@ -171,6 +181,7 @@ export async function saveAsNewProject(
   doc: TimelineDoc,
   materials: Material[],
   log: HistoryLog,
+  ducking?: PersistedDuckingRecord | null,
 ): Promise<ProjectRecord> {
   const db = await openDatabase();
   const tx = db.transaction([STORE_PROJECTS, STORE_MATERIALS, STORE_HISTORY], 'readwrite');
@@ -180,6 +191,7 @@ export async function saveAsNewProject(
     doc: structuredClone(doc),
     revision: 1,
     updatedAt: Date.now(),
+    ducking: ducking ? structuredClone(ducking) : null,
   };
   tx.objectStore(STORE_PROJECTS).add(record);
   const matStore = tx.objectStore(STORE_MATERIALS);

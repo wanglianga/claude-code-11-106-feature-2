@@ -1,7 +1,7 @@
 import { useRef, useState } from 'react';
 import type { WorkbenchStore } from '../state/store';
 import type { DeleteMode } from '../audio/timeline';
-import { SAMPLE_RATE, clipLength, clipProgramRange, formatSeconds } from '../audio/types';
+import { SAMPLE_RATE, clipLength, clipProgramRange, formatSeconds, isClipMuted } from '../audio/types';
 
 const TRACK_HEIGHT = 84;
 const RULER_HEIGHT = 34;
@@ -217,17 +217,18 @@ export function TimelineView({ store }: { store: WorkbenchStore }): JSX.Element 
                     const left = (dragging ? dragClip!.baseStart + dragClip!.dxSamples : c.start) * pxPerSample;
                     const width = clipLength(c) * pxPerSample;
                     const mat = snap.doc.materials.find((m) => m.id === c.materialId);
+                    const muted = isClipMuted(c);
                     return (
                       <div
                         key={c.id}
-                        className={`clip-block ${snap.selectedClipId === c.id ? 'selected' : ''} ${track.locked ? 'is-locked' : ''}`}
+                        className={`clip-block ${snap.selectedClipId === c.id ? 'selected' : ''} ${track.locked ? 'is-locked' : ''} ${muted ? 'is-muted' : ''}`}
                         style={{ left, width, background: track.color }}
                         onPointerDown={(e) => onClipDown(e, c.id, c.start)}
-                        title={`${mat?.name ?? c.materialId}\n源[${c.sourceStart},${c.sourceEnd}) 起${c.start} 增益${c.gain} 止${end}`}
+                        title={`${mat?.name ?? c.materialId}\n源[${c.sourceStart},${c.sourceEnd}) 起${c.start} 增益${c.gain}${muted ? ' 静音' : ''} 止${end}`}
                       >
-                        <span className="clip-label">{mat?.name ?? c.materialId.slice(-6)}</span>
+                        <span className="clip-label">{muted ? '🔇 ' : ''}{mat?.name ?? c.materialId.slice(-6)}</span>
                         <span className="clip-meta">
-                          [{c.sourceStart},{c.sourceEnd}) g={c.gain}
+                          [{c.sourceStart},{c.sourceEnd}) g={c.gain}{muted ? ' 静音' : ''}
                         </span>
                       </div>
                     );

@@ -40,6 +40,17 @@ export interface Clip {
   sourceEnd: number;
   start: number;
   gain: number;
+  /**
+   * 片段静音：静音片段不出声（混音、播放、导出一律跳过），
+   * 但仍保留引用与源区间，便于随时恢复。缺省视为 false。
+   * 配乐避让的人声指纹包含该标志，静音一变即令旧包络失效。
+   */
+  muted?: boolean;
+}
+
+/** 片段是否静音（缺省不静音） */
+export function isClipMuted(clip: Clip): boolean {
+  return clip.muted === true;
 }
 
 export interface Track {

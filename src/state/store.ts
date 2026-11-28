@@ -17,6 +17,24 @@ import {
   makeId,
 } from '../audio/types';
 import {
+  DEFAULT_DUCK_CONFIG,
+  DuckingConfig,
+  AutoEnvelope,
+  EffectiveEnvelope,
+  OverrideRange,
+  DuckStats,
+  buildAutoEnvelope,
+  computeVoiceOnlyPcm,
+  computeVoiceFingerprint,
+  composeEffectiveEnvelope,
+  computeFullDuckStats,
+  makeGainLookup,
+  makeOverride,
+  validateDuckingConfig,
+  duckProgramLength,
+  intervalsFromVoiceClips,
+} from '../audio/ducking';
+import {
   DeleteMode,
   OpResult,
   addTrack,
@@ -28,6 +46,7 @@ import {
   programLength,
   renameTrack,
   setClipGain,
+  setClipMuted,
   setTrackLocked,
   splitClip,
   trimClipSource,
@@ -89,6 +108,22 @@ export interface ConflictState {
   remote: ProjectRecord | null;
 }
 
+/** 配乐避让的对外快照（界面/验收可读，但不可变） */
+export interface DuckingSnapshot {
+  config: DuckingConfig;
+  auto: AutoEnvelope | null;
+  effective: EffectiveEnvelope;
+  overrides: OverrideRange[];
+  /** 自动结果与当前输入指纹是否一致 */
+  stale: boolean;
+  /** 当前是否正在重算（此时 auto 可能是旧版本，不得冒充当前结果） */
+  computing: boolean;
+  /** 最近一次重算失败原因 */
+  error: string | null;
+  /** 最近一次统计 */
+  stats: DuckStats | null;
+}
+
 export interface StoreSnapshot {
   projectId: string | null;
   projectName: string;
@@ -102,9 +137,30 @@ export interface StoreSnapshot {
   selectedClipId: string | null;
   lastMessage: string | null;
   saving: boolean;
+  ducking: DuckingSnapshot;
 }
 
 const AUTOSAVE_DELAY = 800;
+
+/** 随工程持久化的配乐避让状态（配置 + 自动结果 + 覆盖） */
+export interface PersistedDuckingState {
+  config: DuckingConfig;
+  auto: AutoEnvelope | null;
+  overrides: OverrideRange[];
+}
+
+function makeEmptyDuckSnapshot(): DuckingSnapshot {
+  return {
+    config: { ...DEFAULT_DUCK_CONFIG },
+    auto: null,
+    effective: { segments: [], nodes: [], bypass: false, stale: false, applied: false },
+    overrides: [],
+    stale: false,
+    computing: false,
+    error: null,
+    stats: null,
+  };
+}
 
 export class WorkbenchStore {
   private history: EditorHistory | null = null;
@@ -128,6 +184,28 @@ export class WorkbenchStore {
   private activeTokens = new Set<TaskToken>();
   /** 测试/验证记录：最近一次 seek 的恢复步骤 */
   lastRestoreSteps: { checkpointStep: number; replayed: number[] } | null = null;
+
+  // ---------- 配乐避让状态（不进撤销栈，随工程持久化） ----------
+  private duckConfig: DuckingConfig = { ...DEFAULT_DUCK_CONFIG };
+  private duckAuto: AutoEnvelope | null = null;
+  private duckOverrides: OverrideRange[] = [];
+  private duckComputing = false;
+  private duckError: string | null = null;
+  /** 每次结构变更同步计算的当前人声指纹；auto.fingerprint 与之不符即过期 */
+  private duckCurrentFingerprint = '';
+  /** 自动重算串行化：同一时刻只跑一次，避免竞态覆盖 */
+  private duckRuns = new Promise<void>((resolve) => resolve());
+  /** 试听会话（逐节点/局部试听） */
+  private auditioningNodeId: string | null = null;
+  /** 测试/验收：最近一次重算生成的包络（即便已被更新的重算取代） */
+  lastComputedAuto: AutoEnvelope | null = null;
+  /**
+   * 缓存的避让快照：仅在避让相关状态变化时重建。
+   * 播放头每帧都会 getSnapshot，绝不能在此路径上重算指纹/统计或深拷贝包络。
+   */
+  private duckSnap: DuckingSnapshot = makeEmptyDuckSnapshot();
+  /** 避让快照是否需要在下次 emit 时重建（避免播放头每帧都重算） */
+  private duckSnapDirty = false;
 
   constructor(private playback: { stop: () => void; setHeadListener: (fn: null | ((s: number, p: boolean) => void)) => void }) {
     this.playback.setHeadListener((sample, playing) => {
@@ -153,8 +231,18 @@ export class WorkbenchStore {
   };
 
   private emit(): void {
+    // 仅当避让相关状态确实变化时才重建避让快照（播放头每帧 emit 不触发重算）
+    if (this.duckSnapDirty) {
+      this.refreshDuckSnapshot();
+      this.duckSnapDirty = false;
+    }
     this.cachedSnapshot = null; // 状态已变，使缓存快照失效后再通知
     for (const fn of this.listeners) fn();
+  }
+
+  /** 标记避让快照需要重建；下次 emit 时真正重建（合并同一轮多次变更） */
+  private markDuckDirty(): void {
+    this.duckSnapDirty = true;
   }
 
   getSnapshot(): StoreSnapshot {
@@ -173,8 +261,41 @@ export class WorkbenchStore {
       selectedClipId: this.selectedClipId,
       lastMessage: this.lastMessage,
       saving: this.saving,
+      ducking: this.duckSnap,
     };
     return this.cachedSnapshot;
+  }
+
+  /**
+   * 重建避让对外快照。仅在避让相关状态变化（配置/自动结果/覆盖/编辑/开关/重算状态）时调用，
+   * 绝不放在每帧 getSnapshot 的热路径上。
+   * 这里会同步“当前人声指纹”，让过期判定（stale）在编辑后即时生效。
+   */
+  private refreshDuckSnapshot(): void {
+    if (!this.history) {
+      this.duckCurrentFingerprint = '';
+      this.duckSnap = makeEmptyDuckSnapshot();
+      return;
+    }
+    const length = programLength(this.history.doc);
+    this.duckCurrentFingerprint = computeVoiceFingerprint(this.history.doc, this.duckConfig, length);
+    const effective = composeEffectiveEnvelope(
+      this.duckAuto,
+      this.duckOverrides,
+      this.duckCurrentFingerprint,
+      this.duckConfig.bypass,
+    );
+    const stats = this.duckAuto ? computeFullDuckStats(this.duckAuto, effective, length) : null;
+    this.duckSnap = {
+      config: structuredClone(this.duckConfig),
+      auto: this.duckAuto ? structuredClone(this.duckAuto) : null,
+      effective,
+      overrides: structuredClone(this.duckOverrides),
+      stale: effective.stale,
+      computing: this.duckComputing,
+      error: this.duckError,
+      stats,
+    };
   }
 
   setSelectedClip(id: string | null): void {
@@ -234,7 +355,11 @@ export class WorkbenchStore {
     this.headSample = 0;
     this.selectedClipId = null;
     this.waveformCache.clear();
+    this.restoreDucking(record.ducking);
+    this.duckComputing = false;
+    this.duckError = null;
     this.reconcileMaterials();
+    this.markDuckDirty();
     this.emit();
   }
 
@@ -251,6 +376,10 @@ export class WorkbenchStore {
     this.headSample = 0;
     this.selectedClipId = null;
     this.waveformCache.clear();
+    this.restoreDucking(null);
+    this.duckComputing = false;
+    this.duckError = null;
+    this.markDuckDirty();
     this.emit();
   }
 
@@ -329,6 +458,7 @@ export class WorkbenchStore {
     }
     this.reconcileMaterials();
     this.bumpGeneration();
+    this.onDocChangedForDucking();
     this.dirty = true;
     this.scheduleSave();
     this.emit();
@@ -359,6 +489,10 @@ export class WorkbenchStore {
     return this.run('调整增益', { type: 'gain', clipId, gain });
   }
 
+  setClipMuted(clipId: string, muted: boolean): OpResult {
+    return this.run(muted ? '静音片段' : '取消静音', { type: 'mute', clipId, muted });
+  }
+
   trimClipSource(clipId: string, sourceStart: number, sourceEnd: number): OpResult {
     return this.run('裁短片段', { type: 'trim', clipId, sourceStart, sourceEnd });
   }
@@ -379,12 +513,280 @@ export class WorkbenchStore {
     });
   }
 
+  // ---------- 配乐避让 ----------
+
+  /** 当前输入的人声指纹（与自动包络的 fingerprint 比对即知是否过期） */
+  currentDuckFingerprint(): string {
+    if (!this.history) return '';
+    return computeVoiceFingerprint(this.history.doc, this.duckConfig, programLength(this.history.doc));
+  }
+
+  /**
+   * 有效包络（自动 + 覆盖 + 旁路）。仅当未过期且未旁路时 applied=true。
+   * 渲染/试听/导出都以它为准，绝不使用过期结果。
+   */
+  effectiveEnvelope(): EffectiveEnvelope {
+    return composeEffectiveEnvelope(
+      this.duckAuto,
+      this.duckOverrides,
+      this.currentDuckFingerprint(),
+      this.duckConfig.bypass,
+    );
+  }
+
+  /** 供 render/playback 使用的配乐避让参数（无效/过期/旁路时返回 null） */
+  private duckApplyForCurrent(): { musicTrackId: string; gainAt: (p: number) => number } | null {
+    const eff = this.effectiveEnvelope();
+    if (!eff.applied || this.duckConfig.musicTrackId === null) return null;
+    const lookup = makeGainLookup(eff);
+    return { musicTrackId: this.duckConfig.musicTrackId, gainAt: (p) => lookup.at(p) };
+  }
+
+  /** 更新配置（不进入撤销栈），使自动结果立即过期并（可选）触发重算 */
+  setDuckConfig(patch: Partial<DuckingConfig>, opts: { recompute?: boolean } = {}): void {
+    this.duckConfig = { ...this.duckConfig, ...patch, intervals: patch.intervals
+      ? patch.intervals.map(([s, e]) => [s, e] as [number, number])
+      : this.duckConfig.intervals };
+    this.duckError = null;
+    this.markDuckDirty();
+    this.dirty = true;
+    this.scheduleSave();
+    this.emit(); // 指纹已变 => 自动结果立即过期，界面显示“待重算”
+    if (opts.recompute ?? true) this.scheduleDuckRecompute();
+  }
+
+  setDuckMode(mode: DuckingConfig['mode']): void {
+    this.setDuckConfig({ mode });
+  }
+
+  setDuckBypass(bypass: boolean): void {
+    this.duckConfig = { ...this.duckConfig, bypass };
+    this.markDuckDirty();
+    this.dirty = true;
+    this.scheduleSave();
+    this.emit();
+  }
+
+  setDuckIntervals(intervals: Array<[number, number]>): void {
+    this.setDuckConfig({ intervals });
+  }
+
+  /** 用当前时间线选区作为一条已确认活动区间 */
+  addIntervalFromSelection(): { ok: boolean; reason?: string } {
+    if (!this.selection) return { ok: false, reason: '先在时间线标尺上拖出选区' };
+    const { start, end } = this.selection;
+    if (end <= start) return { ok: false, reason: '选区为空' };
+    this.setDuckConfig({ intervals: [...this.duckConfig.intervals, [start, end]] });
+    return { ok: true };
+  }
+
+  removeDuckInterval(index: number): void {
+    const next = this.duckConfig.intervals.filter((_, i) => i !== index);
+    this.setDuckConfig({ intervals: next });
+  }
+
+  clearDuckIntervals(): void {
+    this.setDuckConfig({ intervals: [] });
+  }
+
+  /** 用“人声轨上所有未静音片段”快速生成候选活动区间（编辑仍可再增删） */
+  useVoiceClipsAsIntervals(): { ok: boolean; count: number; reason?: string } {
+    if (!this.history || this.duckConfig.voiceTrackId === null) {
+      return { ok: false, count: 0, reason: '请先指定人声轨' };
+    }
+    const intervals = intervalsFromVoiceClips(this.history.doc, this.duckConfig.voiceTrackId);
+    this.setDuckConfig({ intervals });
+    return { ok: true, count: intervals.length };
+  }
+
+  /**
+   * 实际重算：读取经过片段增益、尚未混入配乐的人声 PCM（仅人声轨、未静音），
+   * 生成/绘制/保存自动包络。串行化并带代次保护：任何一次新编辑都会让旧在途结果作废。
+   */
+  async computeDuckEnvelope(): Promise<void> {
+    if (!this.history) return;
+    const configErr = validateDuckingConfig(this.duckConfig);
+    if (configErr) {
+      this.duckError = configErr;
+      this.markDuckDirty();
+      this.emit();
+      return;
+    }
+    if (!this.history.doc.materials.length) return;
+    const doc = structuredClone(this.history.doc);
+    const length = duckProgramLength(doc);
+    const config = structuredClone(this.duckConfig);
+    const fingerprintAtStart = computeVoiceFingerprint(doc, config, length);
+    const pcmOf = (id: string): Float32Array => this.pcmOf(id);
+    const voicePcm = computeVoiceOnlyPcm(doc, pcmOf, config.voiceTrackId, length);
+
+    const generation = this.generation;
+    this.duckComputing = true;
+    this.markDuckDirty();
+    this.emit();
+
+    // 串行化：等待前一次结束再计算，避免竞态
+    const run = this.duckRuns.then(async () => {
+      if (this.isStale(generation)) return; // 期间发生编辑，放弃（旧结果不冒充当前）
+      // 让出一次事件循环，使“重算中”状态可见
+      await new Promise((r) => setTimeout(r, 0));
+      if (this.isStale(generation)) return;
+      try {
+        const auto = buildAutoEnvelope(doc, config, voicePcm, length);
+        if (this.isStale(generation) || !this.history) return;
+        // 仅当指纹仍与当前输入一致时才写回（双保险）
+        const nowFp = this.currentDuckFingerprint();
+        if (nowFp !== fingerprintAtStart) return;
+        this.duckAuto = auto;
+        this.lastComputedAuto = auto;
+        this.duckError = null;
+        this.markDuckDirty();
+      } catch (e) {
+        this.duckError = (e as Error).message;
+        this.markDuckDirty();
+      }
+    });
+    this.duckRuns = run;
+    await run;
+    // 仅当本次仍是当前代次时才清除“计算中”，避免旧任务误清
+    if (generation === this.generation) {
+      this.duckComputing = false;
+      this.markDuckDirty();
+      this.emit();
+    }
+  }
+
+  /** 防抖自动重算（编辑后调用）；显式按钮仍调 computeDuckEnvelope */
+  private duckRecomputeTimer: ReturnType<typeof setTimeout> | null = null;
+  scheduleDuckRecompute(): void {
+    if (this.duckRecomputeTimer) clearTimeout(this.duckRecomputeTimer);
+    this.duckRecomputeTimer = setTimeout(() => {
+      this.duckRecomputeTimer = null;
+      void this.computeDuckEnvelope();
+    }, 60);
+  }
+
+  /** 结构变更后：自动结果立刻过期（指纹已变），并触发防抖重算 */
+  private onDocChangedForDucking(): void {
+    if (!this.history) return;
+    // 标记避让快照重建 => 下次 emit 时按新指纹判定 stale（旧结果立即“过期”）
+    this.markDuckDirty();
+    if (this.duckAuto) this.scheduleDuckRecompute();
+  }
+
+  /**
+   * 圈定人工覆盖：冻结当前（自动或既有有效）包络在该范围内的原节点，写明理由。
+   * 覆盖只叠加、不参与重算，故“新一轮自动计算不得冲掉已确认覆盖”。
+   */
+  addDuckOverride(start: number, end: number, reason: string): { ok: boolean; reason?: string } {
+    if (end <= start) return { ok: false, reason: '覆盖范围为空' };
+    const source = this.duckAuto;
+    if (!source) return { ok: false, reason: '尚无可冻结的自动包络，请先完成一次重算' };
+    const fp = this.currentDuckFingerprint();
+    const id = makeId('ovr');
+    const ov = makeOverride(source, start, end, reason, fp, id);
+    // 覆盖之间也按范围互斥：删掉被新覆盖完整包含的旧覆盖，避免重复叠加
+    this.duckOverrides = this.duckOverrides.filter((o) => !(o.start >= ov.start && o.end <= ov.end));
+    this.duckOverrides.push(ov);
+    this.markDuckDirty();
+    this.dirty = true;
+    this.scheduleSave();
+    this.emit();
+    return { ok: true };
+  }
+
+  removeDuckOverride(id: string): void {
+    this.duckOverrides = this.duckOverrides.filter((o) => o.id !== id);
+    this.markDuckDirty();
+    this.dirty = true;
+    this.scheduleSave();
+    this.emit();
+  }
+
+  clearDuckOverrides(): void {
+    this.duckOverrides = [];
+    this.markDuckDirty();
+    this.dirty = true;
+    this.scheduleSave();
+    this.emit();
+  }
+
+  /** 自动结果与覆盖的持久化快照（随工程保存） */
+  duckPersistState(): PersistedDuckingState {
+    return {
+      config: structuredClone(this.duckConfig),
+      auto: this.duckAuto ? structuredClone(this.duckAuto) : null,
+      overrides: structuredClone(this.duckOverrides),
+    };
+  }
+
+  private restoreDucking(state: PersistedDuckingState | null | undefined): void {
+    if (!state) {
+      this.duckConfig = { ...DEFAULT_DUCK_CONFIG };
+      this.duckAuto = null;
+      this.duckOverrides = [];
+      return;
+    }
+    this.duckConfig = { ...DEFAULT_DUCK_CONFIG, ...state.config };
+    this.duckAuto = state.auto ?? null;
+    this.duckOverrides = state.overrides ?? [];
+  }
+
+  // ---------- 逐节点试听 ----------
+
+  /** 当前正在试听的节点（null 表示无） */
+  get auditioning(): string | null {
+    return this.auditioningNodeId;
+  }
+
+  /**
+   * 仅试听配乐轨（含包络），从 start 到 end；用于“逐节点试听”。
+   * 使用保存版包络（即便正处于重算/过期）——界面须明确标注“保存版本”，
+   * 不得把它当作新输入的当前结果。
+   */
+  auditionDuckingRange(start: number, end: number, nodeId: string | null): void {
+    if (!this.history) return;
+    const doc = this.history.doc;
+    const length = programLength(doc);
+    const from = Math.max(0, Math.min(start, length));
+    const until = Math.max(from, Math.min(end, length));
+    if (until <= from) {
+      this.lastMessage = '试听范围为空';
+      this.emit();
+      return;
+    }
+    const eff = this.effectiveEnvelope();
+    const musicTrackId = this.duckConfig.musicTrackId;
+    const duck =
+      musicTrackId !== null && eff.segments.length > 0
+        ? { musicTrackId, gainAt: (p: number) => makeGainLookup(eff).at(p) }
+        : null;
+    (this.playback as PlaybackEngine).play(doc, this.pcmOf, from, length, {
+      duck,
+      until,
+    });
+    this.auditioningNodeId = nodeId;
+    this.playing = true;
+    this.headSample = from;
+    this.emit();
+  }
+
+  /** 停止试听 */
+  stopAudition(): void {
+    this.auditioningNodeId = null;
+    this.stopPlay();
+  }
+
+  // ---------- 编辑历史钩子：任何结构变更后令自动结果先失效 ----------
+
+
   undo(): void {
     const h = this.ensureHistory();
     if (!h.canUndo) return;
     h.undo();
     this.reconcileMaterials();
     this.bumpGeneration();
+    this.onDocChangedForDucking();
     this.dirty = true;
     this.scheduleSave();
     this.emit();
@@ -396,6 +798,7 @@ export class WorkbenchStore {
     h.redo();
     this.reconcileMaterials();
     this.bumpGeneration();
+    this.onDocChangedForDucking();
     this.dirty = true;
     this.scheduleSave();
     this.emit();
@@ -408,6 +811,7 @@ export class WorkbenchStore {
     this.lastRestoreSteps = { checkpointStep: detail.checkpointStep, replayed: detail.replayed };
     this.reconcileMaterials();
     this.bumpGeneration();
+    this.onDocChangedForDucking();
     this.dirty = true;
     this.scheduleSave();
     this.emit();
@@ -453,6 +857,7 @@ export class WorkbenchStore {
     if (this.playing) {
       this.playback.stop();
       this.playing = false;
+      this.auditioningNodeId = null;
       this.emit();
       return;
     }
@@ -464,7 +869,11 @@ export class WorkbenchStore {
       return;
     }
     const from = Math.min(this.headSample, length);
-    (this.playback as PlaybackEngine).play(doc, this.pcmOf, from, length);
+    // 试听同样应用有效（未过期、未旁路）的避让包络，绝不使用过期结果
+    (this.playback as PlaybackEngine).play(doc, this.pcmOf, from, length, {
+      duck: this.duckApplyForCurrent(),
+    });
+    this.auditioningNodeId = null;
     this.playing = true;
     this.emit();
   }
@@ -472,11 +881,13 @@ export class WorkbenchStore {
   stopPlay(): void {
     this.playback.stop();
     this.playing = false;
+    this.auditioningNodeId = null;
     this.emit();
   }
 
   /**
-   * 导出 WAV：先固定导出快照（引用与编辑状态），再实际解析引用渲染。
+   * 导出 WAV：先固定导出快照（引用与编辑状态 + 避让包络），再实际解析引用渲染。
+   * 配乐避让仅在有效且未旁路时应用；过期/旁路则不压。
    * 超幅 => OverrangeError，拒绝导出，绝不截顶。
    * 导出启动后文档再变化，也只影响下一次导出（本次基于快照）。
    */
@@ -484,8 +895,16 @@ export class WorkbenchStore {
     if (!this.history) throw new Error('没有打开的工程');
     const problems = checkClipIntegrity(this.history.doc);
     if (problems.length > 0) throw new Error(`完整性校验失败：${problems.join('；')}`);
-    const snapshot = buildExportSnapshot(this.history.doc);
-    const rendered = renderProgram(snapshot.doc, this.pcmOf);
+    const duck = this.duckApplyForCurrent();
+    const duckInfo = duck
+      ? { musicTrackId: duck.musicTrackId, applied: true }
+      : this.duckConfig.musicTrackId !== null
+        ? { musicTrackId: this.duckConfig.musicTrackId, applied: false }
+        : null;
+    const snapshot = buildExportSnapshot(this.history.doc, duckInfo);
+    const rendered = renderProgram(snapshot.doc, this.pcmOf, {
+      duck,
+    });
     if (rendered.overrange) throw new OverrangeError(rendered.peak, rendered.peakAt);
     const buffer = encodeWav16(rendered.pcm);
     return {
@@ -531,6 +950,7 @@ export class WorkbenchStore {
       doc: structuredClone(this.history.doc),
       revision: this.revision,
       updatedAt: Date.now(),
+      ducking: this.duckPersistState(),
     };
     try {
       const saved = await saveProject(record, this.revision);
@@ -570,6 +990,7 @@ export class WorkbenchStore {
       this.history.doc,
       this.listMaterials(),
       this.history.toLog(),
+      this.duckPersistState(),
     );
     this.projectId = rec.id;
     this.revision = rec.revision;
@@ -592,6 +1013,7 @@ export {
   deleteRange,
   moveClip,
   setClipGain,
+  setClipMuted,
   setTrackLocked,
   splitClip,
   trimClipSource,

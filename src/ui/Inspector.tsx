@@ -1,11 +1,12 @@
 import type { WorkbenchStore } from '../state/store';
-import { SAMPLE_RATE, clipLength, formatSeconds } from '../audio/types';
+import { SAMPLE_RATE, clipLength, formatSeconds, isClipMuted } from '../audio/types';
 
 export function Inspector({ store }: { store: WorkbenchStore }): JSX.Element {
   const snap = store.getSnapshot();
   const selectedClipId = snap.selectedClipId;
   const clip = snap.doc.clips.find((c) => c.id === selectedClipId) ?? null;
   const problems = store.integrityProblems();
+  const clipMuted = clip ? isClipMuted(clip) : false;
 
   return (
     <aside className="panel inspector">
@@ -61,6 +62,17 @@ export function Inspector({ store }: { store: WorkbenchStore }): JSX.Element {
                 value={clip.gain}
                 onChange={(e) => store.setClipGain(clip.id, Number(e.target.value))}
               />
+            </label>
+            <label className="mute-row">
+              <input
+                type="checkbox"
+                checked={clipMuted}
+                onChange={(e) => {
+                  const r = store.setClipMuted(clip.id, e.target.checked);
+                  if (!r.ok) alert(r.reason);
+                }}
+              />
+              静音（不出声，仍保留引用；人声静音会令避让旧结果失效）
             </label>
             <label>
               源起点（秒）

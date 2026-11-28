@@ -8,12 +8,19 @@
  * 播放会话带代次 id：工程切换、再次编辑或手动停止时旧会话立即作废，
  * 已调度的源节点全部断开，旧声音绝不会替换当前时间线对应的声音。
  */
-import { Clip, SAMPLE_RATE, TimelineDoc, clipLength } from './types';
-import { PcmLookup } from './render';
+import { Clip, SAMPLE_RATE, TimelineDoc, clipLength, isClipMuted } from './types';
+import { DuckApply, PcmLookup } from './render';
 
 export interface PlaybackHandle {
   stop: () => void;
   readonly sessionId: number;
+}
+
+export interface PlayOptions {
+  /** 配乐避让（可选）；仅作用于配乐轨片段 */
+  duck?: DuckApply | null;
+  /** 只试听到该节目样本为止（逐节点试听/局部试听用），缺省到节目末 */
+  until?: number;
 }
 
 let sessionSeq = 0;
@@ -44,12 +51,14 @@ export class PlaybackEngine {
   /**
    * 从 fromSample 开始播放整个节目（lengthSamples 处自然结束）。
    * pcmOf 必须返回当前工程的素材 PCM；调用方保证 doc/pcm 属于同一代次快照。
+   * duck 若给出，仅对配乐轨片段按包络逐样本调度；静音片段一律不出声。
    */
   play(
     doc: TimelineDoc,
     pcmOf: PcmLookup,
     fromSample: number,
     lengthSamples: number,
+    options: PlayOptions = {},
   ): PlaybackHandle {
     this.stopInternal();
     const ctx = this.ensureContext();
@@ -58,6 +67,8 @@ export class PlaybackEngine {
     const sources: AudioScheduledSourceNode[] = [];
     const startCtxTime = ctx.currentTime + 0.05;
     const fromSeconds = fromSample / SAMPLE_RATE;
+    const duck = options.duck ?? null;
+    const endLimit = Math.max(fromSample, Math.min(lengthSamples, options.until ?? lengthSamples));
 
     // 为本次会话涉及的素材建 AudioBuffer
     const bufferCache = new Map<string, AudioBuffer>();
@@ -73,38 +84,51 @@ export class PlaybackEngine {
     };
 
     for (const clip of doc.clips) {
-      const [, end] = [clip.start, clip.start + clipLength(clip)];
-      if (end <= fromSample) continue;
+      if (isClipMuted(clip)) continue; // 静音片段不出声
+      const clipEnd = clip.start + clipLength(clip);
+      if (clipEnd <= fromSample || clip.start >= endLimit) continue;
       const len = clipLength(clip);
+      const skip = Math.max(0, fromSample - clip.start);
+      const playedLen = Math.min(len - skip, endLimit - (clip.start + skip));
+      if (playedLen <= 0) continue;
+      const playAtProgram = clip.start + skip; // 本次播放的第一个节目样本
+
       const src = ctx.createBufferSource();
       src.buffer = bufferOf(clip.materialId);
       const gain = ctx.createGain();
-      gain.gain.value = clip.gain;
+      const scheduled = Math.max(startCtxTime, startCtxTime + (clip.start - fromSample) / SAMPLE_RATE);
+      const playDur = playedLen / SAMPLE_RATE;
+
+      if (duck !== null && clip.trackId === duck.musicTrackId) {
+        // 配乐避让：把包络打成逐 ~10ms 的增益曲线，乘在片段增益之上
+        const curve = buildDuckCurve(duck, playAtProgram, playedLen, clip.gain);
+        if (playDur > 0.02 && typeof gain.gain.setValueCurveAtTime === 'function') {
+          gain.gain.setValueCurveAtTime(curve, scheduled, playDur);
+        } else {
+          gain.gain.value = curve[Math.floor(curve.length / 2)] ?? clip.gain;
+        }
+      } else {
+        gain.gain.value = clip.gain;
+      }
+
       src.connect(gain).connect(ctx.destination);
-      // 播放头到达 clip.start 的上下文时刻；若从片段中间开始，偏移源起点
-      const when = startCtxTime + (clip.start - fromSample) / SAMPLE_RATE;
-      const skip = Math.max(0, fromSample - clip.start);
-      src.start(
-        Math.max(startCtxTime, when),
-        (clip.sourceStart + skip) / SAMPLE_RATE,
-        (len - skip) / SAMPLE_RATE,
-      );
+      src.start(scheduled, (clip.sourceStart + skip) / SAMPLE_RATE, playDur);
       sources.push(src);
     }
 
     const session = { sessionId, sources };
     this.active = session;
 
-    const totalDuration = (lengthSamples - fromSample) / SAMPLE_RATE;
+    const totalDuration = (endLimit - fromSample) / SAMPLE_RATE;
     const stopAt = startCtxTime + totalDuration + 0.1;
     const tick = () => {
       if (this.active?.sessionId !== sessionId) return;
       const elapsed = Math.max(0, ctx.currentTime - startCtxTime + fromSeconds);
-      const sample = Math.min(lengthSamples, Math.round(elapsed * SAMPLE_RATE));
+      const sample = Math.min(endLimit, Math.round(elapsed * SAMPLE_RATE));
       this.onHead?.(sample, true);
       if (ctx.currentTime >= stopAt) {
         this.stopInternal();
-        this.onHead?.(Math.min(lengthSamples, Math.round((fromSeconds + totalDuration) * SAMPLE_RATE)), false);
+        this.onHead?.(Math.min(endLimit, Math.round((fromSeconds + totalDuration) * SAMPLE_RATE)), false);
         return;
       }
       this.rafId = requestAnimationFrame(tick);
@@ -164,4 +188,22 @@ export function clipAudibleRange(clip: Clip, fromSample: number): [number, numbe
   const end = clip.start + clipLength(clip);
   if (end <= fromSample) return null;
   return [Math.max(clip.start, fromSample), end];
+}
+
+/**
+ * 把配乐避让包络打成 Web Audio GainNode 可用的曲线。
+ * 以约 10ms 一格采样（480 样本），返回长度 >= 2 的 Float32Array（setValueCurveAtTime 要求）。
+ * 每一格的增益 = 该节目位置包络值 × 片段增益；曲线首尾与包络片段端点对齐。
+ */
+export function buildDuckCurve(duck: DuckApply, programStart: number, playedLen: number, clipGain: number): Float32Array {
+  const STEP = 480; // 10ms
+  const steps = Math.max(2, Math.ceil(playedLen / STEP) + 1);
+  const curve = new Float32Array(steps);
+  for (let i = 0; i < steps; i += 1) {
+    const pos = programStart + Math.min(playedLen - 1, i * STEP);
+    curve[i] = duck.gainAt(pos) * clipGain;
+  }
+  // 曲线在片段尾端应回到最后一个真实样本附近，避免长片段尾部多压 10ms 以内
+  curve[steps - 1] = duck.gainAt(programStart + playedLen - 1) * clipGain;
+  return curve;
 }
